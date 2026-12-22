@@ -271,6 +271,20 @@ def buat_teks_monitoring(judul="📊 *Status Monitoring TaniTepat*"):
         f"- Status Pompa: `{pompa_txt}`"
     )
 
+def cek_alat_online(timeout=3.0):
+    if not mqtt_client.is_connected():
+        return False
+
+    waktu_awal = timestamp_update_sensor
+    mqtt_client.publish(TOPIC_KONTROL, "REQ_STATUS")
+
+    batas_waktu = time.time() + timeout
+    while time.time() < batas_waktu:
+        if timestamp_update_sensor > waktu_awal:
+            return True
+        time.sleep(0.1)
+    return False
+
 def kirim_status_monitoring(chat_id):
     # Minta ESP32 kirim data terbaru, tunggu sebentar biar respons sempat masuk
     mqtt_client.publish(TOPIC_KONTROL, "REQ_STATUS")
@@ -437,6 +451,15 @@ def handle_menu(message):
     bot.clear_step_handler_by_chat_id(message.chat.id)
 
     if message.text == "💦 Siram Sekarang":
+        bot.send_chat_action(message.chat.id, "typing")
+        if not cek_alat_online(timeout=3.0):
+            bot.send_message(
+                message.chat.id,
+                "❌ *Gagal menyiram!*\nAlat IoT sedang mati atau tidak terhubung ke internet. Pastikan ESP32 menyala dan tersambung Wi-Fi.",
+                parse_mode="Markdown"
+            )
+            return
+
         waktu_siram_manual = time.time()
         mqtt_client.publish(TOPIC_KONTROL, "SIRAM_MANUAL")
         waktu = catat_riwayat("Penyiraman Manual (Telegram)")
