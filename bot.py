@@ -17,8 +17,7 @@ INTERVAL_LAPORAN_DETIK = 3600  # 3600 detik = 1 jam (ubah ke 60 jika ingin tes c
 bot = telebot.TeleBot(TOKEN)
 
 # --- 2. KONFIGURASI DATABASE SQLITE ---
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_NAME = os.path.join(BASE_DIR, "riwayat_tanitepat.db")
+DB_NAME = "riwayat_tanitepat.db"
 
 def init_db():
     conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -102,7 +101,7 @@ def on_message(client, userdata, msg):
             payload_str = msg.payload.decode("utf-8")
             data_baru = json.loads(payload_str)
 
-            # Validasi format payload agar JSON asing di broker publik diabaikan
+            # Validasi format JSON agar payload asing di broker publik diabaikan
             if not isinstance(data_baru, dict) or not any(k in data_baru for k in ("pump", "soil_percent", "temperature")):
                 print(f"[MQTT] Payload diabaikan (format tidak sesuai): {data_baru}")
                 return
@@ -188,7 +187,7 @@ def on_message(client, userdata, msg):
             print(f"[MQTT] Gagal parsing JSON: {e}")
 
 try:
-    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
 except AttributeError:
     mqtt_client = mqtt.Client()
 
@@ -279,10 +278,6 @@ def buat_teks_monitoring(judul="📊 *Status Monitoring TaniTepat*"):
     )
 
 def cek_alat_online(timeout=3.0):
-    """
-    Mengirim ping 'REQ_STATUS' ke ESP32 dan menunggu balasan data sensor baru
-    selama maksimal `timeout` detik (default 3.0 detik).
-    """
     if not mqtt_client.is_connected():
         return False
 
@@ -338,7 +333,7 @@ threading.Thread(target=loop_laporan_berkala, daemon=True).start()
 def proses_input_jadwal(message):
     teks = (message.text or "").strip()
 
-    if teks.lower() in ['/stop', 'batal']:
+    if teks.lower().split('@')[0] in ['/stop', 'batal']:
         bot.send_message(message.chat.id, "❌ Pengaturan jadwal dibatalkan.", reply_markup=main_menu())
         return
     if teks in MENU_UTAMA:
@@ -348,18 +343,6 @@ def proses_input_jadwal(message):
     try:
         jam_obj = datetime.strptime(teks, "%H:%M")
         jam_valid = jam_obj.strftime("%H:%M")
-
-        mqtt_client.publish(TOPIC_KONTROL, f"MODE_JADWAL:{jam_valid}")
-        simpan_pengaturan("mode_aktif", f"Jadwal ({jam_valid} WIB)")
-        simpan_pengaturan("jadwal_jam", jam_valid)
-        catat_riwayat(f"Ubah Mode: Jadwal Pukul {jam_valid} WIB")
-
-        bot.send_message(
-            message.chat.id,
-            f"✅ *Jadwal berhasil disimpan!*\nSistem akan menyiram otomatis pada pukul *{jam_valid} WIB*.",
-            parse_mode="Markdown",
-            reply_markup=main_menu()
-        )
     except ValueError:
         msg = bot.send_message(
             message.chat.id,
@@ -367,11 +350,34 @@ def proses_input_jadwal(message):
             parse_mode="Markdown"
         )
         bot.register_next_step_handler(msg, proses_input_jadwal)
+        return
+
+    bot.send_chat_action(message.chat.id, "typing")
+    if not cek_alat_online(timeout=3.0):
+        bot.send_message(
+            message.chat.id,
+            "❌ *Gagal menyimpan jadwal!*\nAlat IoT sedang mati atau tidak terhubung ke internet. Pengaturan tidak diubah agar tetap sinkron dengan ESP32.",
+            parse_mode="Markdown",
+            reply_markup=main_menu()
+        )
+        return
+
+    mqtt_client.publish(TOPIC_KONTROL, f"MODE_JADWAL:{jam_valid}")
+    simpan_pengaturan("mode_aktif", f"Jadwal ({jam_valid} WIB)")
+    simpan_pengaturan("jadwal_jam", jam_valid)
+    catat_riwayat(f"Ubah Mode: Jadwal Pukul {jam_valid} WIB")
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ *Jadwal berhasil disimpan!*\nSistem akan menyiram otomatis pada pukul *{jam_valid} WIB*.",
+        parse_mode="Markdown",
+        reply_markup=main_menu()
+    )
 
 def proses_input_suhu(message):
     teks = (message.text or "").strip()
 
-    if teks.lower() in ['/stop', 'batal']:
+    if teks.lower().split('@')[0] in ['/stop', 'batal']:
         bot.send_message(message.chat.id, "❌ Pengaturan batas suhu dibatalkan.", reply_markup=main_menu())
         return
     if teks in MENU_UTAMA:
@@ -382,20 +388,7 @@ def proses_input_suhu(message):
         suhu = float(teks.replace(",", "."))
         if not (10 <= suhu <= 60):
             raise ValueError("Di luar rentang wajar")
-
         suhu_str = f"{suhu:g}"
-
-        mqtt_client.publish(TOPIC_KONTROL, f"MODE_SUHU:{suhu_str}")
-        simpan_pengaturan("mode_aktif", f"Sensor Suhu (>= {suhu_str}°C)")
-        simpan_pengaturan("batas_suhu", suhu_str)
-        catat_riwayat(f"Ubah Mode: Suhu >= {suhu_str}°C")
-
-        bot.send_message(
-            message.chat.id,
-            f"✅ *Batas suhu berhasil disimpan!*\nSistem akan menyiram otomatis jika suhu mencapai *{suhu_str}°C* atau lebih.",
-            parse_mode="Markdown",
-            reply_markup=main_menu()
-        )
     except ValueError:
         msg = bot.send_message(
             message.chat.id,
@@ -403,11 +396,34 @@ def proses_input_suhu(message):
             parse_mode="Markdown"
         )
         bot.register_next_step_handler(msg, proses_input_suhu)
+        return
+
+    bot.send_chat_action(message.chat.id, "typing")
+    if not cek_alat_online(timeout=3.0):
+        bot.send_message(
+            message.chat.id,
+            "❌ *Gagal menyimpan batas suhu!*\nAlat IoT sedang mati atau tidak terhubung ke internet. Pengaturan tidak diubah agar tetap sinkron dengan ESP32.",
+            parse_mode="Markdown",
+            reply_markup=main_menu()
+        )
+        return
+
+    mqtt_client.publish(TOPIC_KONTROL, f"MODE_SUHU:{suhu_str}")
+    simpan_pengaturan("mode_aktif", f"Sensor Suhu (>= {suhu_str}°C)")
+    simpan_pengaturan("batas_suhu", suhu_str)
+    catat_riwayat(f"Ubah Mode: Suhu >= {suhu_str}°C")
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ *Batas suhu berhasil disimpan!*\nSistem akan menyiram otomatis jika suhu mencapai *{suhu_str}°C* atau lebih.",
+        parse_mode="Markdown",
+        reply_markup=main_menu()
+    )
 
 def proses_input_tanah(message):
     teks = (message.text or "").strip()
 
-    if teks.lower() in ['/stop', 'batal']:
+    if teks.lower().split('@')[0] in ['/stop', 'batal']:
         bot.send_message(message.chat.id, "❌ Pengaturan kelembapan tanah dibatalkan.", reply_markup=main_menu())
         return
     if teks in MENU_UTAMA:
@@ -418,20 +434,7 @@ def proses_input_tanah(message):
         kelembapan = float(teks.replace(",", "."))
         if not (0 <= kelembapan <= 100):
             raise ValueError("Di luar rentang 0-100%")
-
         kelembapan_str = f"{kelembapan:g}"
-
-        mqtt_client.publish(TOPIC_KONTROL, f"MODE_TANAH:{kelembapan_str}")
-        simpan_pengaturan("mode_aktif", f"Kelembapan Tanah (< {kelembapan_str}%)")
-        simpan_pengaturan("batas_tanah", kelembapan_str)
-        catat_riwayat(f"Ubah Mode: Kelembapan Tanah < {kelembapan_str}%")
-
-        bot.send_message(
-            message.chat.id,
-            f"✅ *Batas kelembapan tanah berhasil disimpan!*\nSistem akan menyiram otomatis jika kelembapan tanah di bawah *{kelembapan_str}%*.",
-            parse_mode="Markdown",
-            reply_markup=main_menu()
-        )
     except ValueError:
         msg = bot.send_message(
             message.chat.id,
@@ -439,14 +442,35 @@ def proses_input_tanah(message):
             parse_mode="Markdown"
         )
         bot.register_next_step_handler(msg, proses_input_tanah)
+        return
+
+    bot.send_chat_action(message.chat.id, "typing")
+    if not cek_alat_online(timeout=3.0):
+        bot.send_message(
+            message.chat.id,
+            "❌ *Gagal menyimpan batas kelembapan tanah!*\nAlat IoT sedang mati atau tidak terhubung ke internet. Pengaturan tidak diubah agar tetap sinkron dengan ESP32.",
+            parse_mode="Markdown",
+            reply_markup=main_menu()
+        )
+        return
+
+    mqtt_client.publish(TOPIC_KONTROL, f"MODE_TANAH:{kelembapan_str}")
+    simpan_pengaturan("mode_aktif", f"Kelembapan Tanah (< {kelembapan_str}%)")
+    simpan_pengaturan("batas_tanah", kelembapan_str)
+    catat_riwayat(f"Ubah Mode: Kelembapan Tanah < {kelembapan_str}%")
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ *Batas kelembapan tanah berhasil disimpan!*\nSistem akan menyiram otomatis jika kelembapan tanah di bawah *{kelembapan_str}%*.",
+        parse_mode="Markdown",
+        reply_markup=main_menu()
+    )
 
 # --- 7. HANDLERS UTAMA ---
 @bot.message_handler(commands=['start', 'stop', 'monitoring', 'status', 'notif_jam'])
 def handle_commands(message):
     simpan_pengaturan("chat_id_notif", message.chat.id)
     bot.clear_step_handler_by_chat_id(message.chat.id)
-
-    # Normalisasi agar command di Grup Telegram (mis. /start@NamaBot) tetap terbaca
     cmd = (message.text or "").split()[0].split('@')[0]
 
     if cmd == '/start':
@@ -525,6 +549,15 @@ def handle_menu(message):
         bot.send_message(message.chat.id, f"❌ Perintah dikirim ke kebun! Katup air DIMATIKAN pada {waktu}.")
 
     elif message.text == "⚙️ Atur Sistem Penyiraman":
+        bot.send_chat_action(message.chat.id, "typing")
+        if not cek_alat_online(timeout=3.0):
+            bot.send_message(
+                message.chat.id,
+                "❌ *Gagal membuka pengaturan!*\nAlat IoT sedang mati atau tidak terhubung ke internet. Pastikan ESP32 menyala agar pengaturan tersinkron.",
+                parse_mode="Markdown"
+            )
+            return
+
         mode_sekarang = ambil_pengaturan("mode_aktif", "Belum diatur")
         bot.send_message(
             message.chat.id,
