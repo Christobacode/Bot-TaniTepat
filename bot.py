@@ -17,7 +17,8 @@ INTERVAL_LAPORAN_DETIK = 3600  # 3600 detik = 1 jam (ubah ke 60 jika ingin tes c
 bot = telebot.TeleBot(TOKEN)
 
 # --- 2. KONFIGURASI DATABASE SQLITE ---
-DB_NAME = "riwayat_tanitepat.db"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_NAME = os.path.join(BASE_DIR, "riwayat_tanitepat.db")
 
 def init_db():
     conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -100,6 +101,12 @@ def on_message(client, userdata, msg):
         try:
             payload_str = msg.payload.decode("utf-8")
             data_baru = json.loads(payload_str)
+
+            # Validasi format payload agar JSON asing di broker publik diabaikan
+            if not isinstance(data_baru, dict) or not any(k in data_baru for k in ("pump", "soil_percent", "temperature")):
+                print(f"[MQTT] Payload diabaikan (format tidak sesuai): {data_baru}")
+                return
+
             data_sensor = data_baru
             waktu_update_sensor = datetime.now().strftime("%H:%M:%S")
             timestamp_update_sensor = time.time()
@@ -181,7 +188,7 @@ def on_message(client, userdata, msg):
             print(f"[MQTT] Gagal parsing JSON: {e}")
 
 try:
-    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 except AttributeError:
     mqtt_client = mqtt.Client()
 
@@ -272,6 +279,10 @@ def buat_teks_monitoring(judul="📊 *Status Monitoring TaniTepat*"):
     )
 
 def cek_alat_online(timeout=3.0):
+    """
+    Mengirim ping 'REQ_STATUS' ke ESP32 dan menunggu balasan data sensor baru
+    selama maksimal `timeout` detik (default 3.0 detik).
+    """
     if not mqtt_client.is_connected():
         return False
 
@@ -286,9 +297,17 @@ def cek_alat_online(timeout=3.0):
     return False
 
 def kirim_status_monitoring(chat_id):
-    # Minta ESP32 kirim data terbaru, tunggu sebentar biar respons sempat masuk
-    mqtt_client.publish(TOPIC_KONTROL, "REQ_STATUS")
-    time.sleep(1.2)
+    bot.send_chat_action(chat_id, "typing")
+    if not cek_alat_online(timeout=3.0):
+        mode_setting = ambil_pengaturan("mode_aktif", "Belum diatur")
+        bot.send_message(
+            chat_id,
+            "🔴 *Status Monitoring TaniTepat: ALAT IoT MATI / OFFLINE*\n\n"
+            f"⚙️ *Setting Bot:* `{mode_setting}`\n"
+            "⚠️ _ESP32 tidak merespons. Pastikan alat menyala dan terhubung Wi-Fi._",
+            parse_mode="Markdown"
+        )
+        return
     bot.send_message(chat_id, buat_teks_monitoring(), parse_mode="Markdown")
 
 def loop_laporan_berkala():
@@ -300,10 +319,17 @@ def loop_laporan_berkala():
             if ambil_pengaturan("notif_jam_aktif", "ON") == "ON":
                 chat_id_str = ambil_pengaturan("chat_id_notif", "")
                 if chat_id_str:
-                    mqtt_client.publish(TOPIC_KONTROL, "REQ_STATUS")
-                    time.sleep(1.2)
-                    teks = buat_teks_monitoring("🕐 *Laporan Monitoring Berkala (Tiap 1 Jam)*")
-                    kirim_notif(teks)
+                    if not cek_alat_online(timeout=3.0):
+                        mode_setting = ambil_pengaturan("mode_aktif", "Belum diatur")
+                        kirim_notif(
+                            "🕐 *Laporan Monitoring Berkala (Tiap 1 Jam)*\n\n"
+                            "🔴 *Status Alat: MATI / OFFLINE*\n"
+                            f"⚙️ *Setting Bot:* `{mode_setting}`\n"
+                            "⚠️ _ESP32 tidak merespons. Pastikan alat menyala dan terhubung Wi-Fi._"
+                        )
+                    else:
+                        teks = buat_teks_monitoring("🕐 *Laporan Monitoring Berkala (Tiap 1 Jam)*")
+                        kirim_notif(teks)
                     print(f"[NOTIF] Laporan berkala terkirim pada {datetime.now().strftime('%H:%M:%S')}")
 
 threading.Thread(target=loop_laporan_berkala, daemon=True).start()
@@ -420,20 +446,32 @@ def handle_commands(message):
     simpan_pengaturan("chat_id_notif", message.chat.id)
     bot.clear_step_handler_by_chat_id(message.chat.id)
 
-    if message.text == '/start':
+    # Normalisasi agar command di Grup Telegram (mis. /start@NamaBot) tetap terbaca
+    cmd = (message.text or "").split()[0].split('@')[0]
+
+    if cmd == '/start':
         bot.send_message(
             message.chat.id,
             "Halo! Sistem Otomasi Penyiraman TaniTepat siap digunakan. Pilih menu di bawah:\n\n🔔 _Notifikasi penyiraman & laporan sensor tiap 1 jam sudah aktif untuk chat ini._",
             parse_mode="Markdown",
             reply_markup=main_menu()
         )
-    elif message.text == '/stop':
+    elif cmd == '/stop':
+        bot.send_chat_action(message.chat.id, "typing")
+        if not cek_alat_online(timeout=3.0):
+            bot.send_message(
+                message.chat.id,
+                "❌ *Gagal menghentikan pompa!*\nAlat IoT sedang mati atau tidak terhubung ke internet.",
+                parse_mode="Markdown",
+                reply_markup=main_menu()
+            )
+            return
         mqtt_client.publish(TOPIC_KONTROL, "STOP_POMPA")
         waktu = catat_riwayat("Stop Darurat (Command /stop)")
         bot.send_message(message.chat.id, f"❌ Perintah dikirim: Sistem pompa dihentikan pada {waktu}.", reply_markup=main_menu())
-    elif message.text in ['/monitoring', '/status']:
+    elif cmd in ['/monitoring', '/status']:
         kirim_status_monitoring(message.chat.id)
-    elif message.text == '/notif_jam':
+    elif cmd == '/notif_jam':
         status_lama = ambil_pengaturan("notif_jam_aktif", "ON")
         status_baru = "OFF" if status_lama == "ON" else "ON"
         simpan_pengaturan("notif_jam_aktif", status_baru)
@@ -460,12 +498,28 @@ def handle_menu(message):
             )
             return
 
+        if data_sensor and data_sensor.get("water_ok") is False:
+            bot.send_message(
+                message.chat.id,
+                "⚠️ *Gagal menyiram!*\nAir tandon sedang rendah/kosong. Isi tandon terlebih dahulu.",
+                parse_mode="Markdown"
+            )
+            return
+
         waktu_siram_manual = time.time()
         mqtt_client.publish(TOPIC_KONTROL, "SIRAM_MANUAL")
         waktu = catat_riwayat("Penyiraman Manual (Telegram)")
         bot.send_message(message.chat.id, f"✅ Perintah dikirim ke kebun! Katup air dibuka pada {waktu}.")
 
     elif message.text == "🛑 Stop Siram":
+        bot.send_chat_action(message.chat.id, "typing")
+        if not cek_alat_online(timeout=3.0):
+            bot.send_message(
+                message.chat.id,
+                "❌ *Gagal menghentikan pompa!*\nAlat IoT sedang mati atau tidak terhubung ke internet.",
+                parse_mode="Markdown"
+            )
+            return
         mqtt_client.publish(TOPIC_KONTROL, "STOP_POMPA")
         waktu = catat_riwayat("Stop Penyiraman (Telegram)")
         bot.send_message(message.chat.id, f"❌ Perintah dikirim ke kebun! Katup air DIMATIKAN pada {waktu}.")
